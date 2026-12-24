@@ -56,6 +56,9 @@ services:
       RESTING_HR_LOOKBACK_HOURS: 20
       RESTING_HR_VMC_MAX: 40
       RESTING_HR_MIN_SAMPLES: 20
+      # Optional: push steps and sleep to Endurain, see README.md#endurain
+      ENDURAIN_URL: ${ENDURAIN_URL:-}
+      ENDURAIN_API_KEY: ${ENDURAIN_API_KEY:-}
       RUST_LOG: info
     depends_on:
       - influxdb

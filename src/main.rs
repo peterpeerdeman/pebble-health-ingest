@@ -7,6 +7,7 @@
 //!   GET  /v1/pebble/state?device=NAME  newest minute stored for that device
 //!   POST /v1/pebble/state {"device"}   same, for clients that can only POST
 
+mod endurain;
 mod influx;
 mod line;
 mod resting_hr;
@@ -63,6 +64,8 @@ pub struct Config {
     /// of noisy points.
     pub resting_hr_min_samples: usize,
     pub listen_addr: SocketAddr,
+    /// Push steps and sleep to Endurain; `None` (no URL set) disables it.
+    pub endurain: Option<endurain::Settings>,
 }
 
 impl Config {
@@ -89,8 +92,30 @@ impl Config {
             resting_hr_vmc_max: env_or("RESTING_HR_VMC_MAX", "40").parse()?,
             resting_hr_min_samples: env_or("RESTING_HR_MIN_SAMPLES", "20").parse()?,
             listen_addr,
+            endurain: endurain_from_env()?,
         })
     }
+}
+
+fn endurain_from_env() -> anyhow::Result<Option<endurain::Settings>> {
+    let url = env_or("ENDURAIN_URL", "");
+    let api_key = env_or("ENDURAIN_API_KEY", "").trim().to_string();
+    match (url.is_empty(), api_key.is_empty()) {
+        (true, _) => return Ok(None),
+        // Not fatal: a missing key must not stop the watch from syncing.
+        (false, true) => {
+            tracing::warn!("ENDURAIN_URL is set but ENDURAIN_API_KEY is not; endurain sync is off");
+            return Ok(None);
+        }
+        _ => {}
+    }
+    Ok(Some(endurain::Settings {
+        url: url.trim_end_matches('/').to_string(),
+        api_key,
+        days: env_or("ENDURAIN_DAYS", "3").parse()?,
+        settle: Duration::from_secs(60),
+        write_gap: Duration::from_millis(2_100),
+    }))
 }
 
 fn env_or(key: &str, default: &str) -> String {
@@ -103,6 +128,8 @@ fn env_or(key: &str, default: &str) -> String {
 pub struct AppState {
     pub cfg: Config,
     pub http: reqwest::Client,
+    /// Signalled when a daily rollup is stored.
+    pub endurain_wake: tokio::sync::Notify,
 }
 
 #[tokio::main]
@@ -116,18 +143,25 @@ async fn main() -> anyhow::Result<()> {
     // `pebble-ingest healthcheck` is what the Docker HEALTHCHECK runs: the
     // runtime image has no curl, and this keeps it that way.
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
+        install_tls_provider();
         return healthcheck().await;
     }
 
+    install_tls_provider();
     let cfg = Config::from_env()?;
     let state = Arc::new(AppState {
         cfg: cfg.clone(),
         http: reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?,
+        endurain_wake: Default::default(),
     });
 
     influx::ensure_database(&state).await;
+    if let Some(e) = cfg.endurain.clone() {
+        tracing::info!(url = %e.url, days = e.days, "endurain sync enabled");
+        tokio::spawn(endurain::run(state.clone(), e));
+    }
 
     let listener = tokio::net::TcpListener::bind(cfg.listen_addr).await?;
     tracing::info!(
@@ -140,6 +174,16 @@ async fn main() -> anyhow::Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+/// reqwest is built without a default crypto provider and refuses to build a
+/// client until one is installed.
+fn install_tls_provider() {
+    // "Deprecated" is about ring lacking post-quantum key exchange. The
+    // alternative, aws-lc-rs, needs far more than gcc to cross-compile.
+    #[allow(deprecated)]
+    // Err only means one is already installed.
+    let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
 pub type App = MapRequest<Router, fn(Request) -> Request>;
@@ -353,7 +397,13 @@ struct Rendered {
 /// server-computed estimate (see resting_hr.rs), preferred over the watch's
 /// own naive `daily.hr_resting` when available - `None` here just means "fall
 /// back to the watch's value", not "no history was queried".
-fn render_batch(batch: &Batch, device: &str, now: i64, resting_hr: Option<i64>) -> Rendered {
+fn render_batch(
+    batch: &Batch,
+    device: &str,
+    now: i64,
+    tz: chrono_tz::Tz,
+    resting_hr: Option<i64>,
+) -> Rendered {
     let mut body = String::with_capacity(batch.minutes.len() * 96);
     let mut accepted = 0usize;
     let mut rejected = 0usize;
@@ -392,8 +442,7 @@ fn render_batch(batch: &Batch, device: &str, now: i64, resting_hr: Option<i64>) 
     }
 
     if let Some(d) = &batch.daily {
-        if in_range(d.t) {
-            let t = d.t - d.t.rem_euclid(86_400);
+        if let Some(t) = day_stamp(d.t, tz).filter(|_| in_range(d.t)) {
             let mut p = line::Point::new("pebble_daily", t);
             p.tag("device", device);
             p.ifield("steps", d.steps)
@@ -474,6 +523,16 @@ fn render_hrv(row: &[i64], device: &str, in_range: &impl Fn(i64) -> bool) -> Opt
 // Fitbit archive's schema, units and types (see docs/consolidation-plan.md):
 // float fields, kilometres, minutes, and daily points stamped at local
 // midnight so they line up with the copied Fitbit data.
+
+/// Timestamp of the daily point for the local day containing `t`: midnight UTC
+/// of that *date*. The watch sends local midnight, which east of Greenwich is
+/// still the previous day in UTC, so snapping `t` itself files a day early.
+fn day_stamp(t: i64, tz: chrono_tz::Tz) -> Option<i64> {
+    let date = chrono::DateTime::from_timestamp(t, 0)?
+        .with_timezone(&tz)
+        .date_naive();
+    Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp())
+}
 
 /// Unix second of local midnight, in `tz`, of the day containing `t`.
 fn local_midnight(t: i64, tz: chrono_tz::Tz) -> Option<i64> {
@@ -589,7 +648,7 @@ async fn ingest(
         None => None,
     };
 
-    let r = render_batch(&batch, &device, now, resting_hr);
+    let r = render_batch(&batch, &device, now, st.cfg.health_tz, resting_hr);
 
     if !r.body.is_empty() {
         influx::write(&st, &st.cfg.influx_db, &r.body)
@@ -610,6 +669,10 @@ async fn ingest(
                 tracing::warn!(device = %device, error = %e, "health mirror write failed");
             }
         }
+    }
+
+    if batch.daily.is_some() {
+        st.endurain_wake.notify_one();
     }
 
     tracing::info!(
@@ -801,7 +864,7 @@ mod tests {
                 {"t": NOW - 60, "steps": 0, "hr": 0, "vmc": 12, "orientation": 97, "light": 2}
             ]
         }));
-        let r = render_batch(&b, "pt2", NOW, None);
+        let r = render_batch(&b, "pt2", NOW, chrono_tz::Europe::Amsterdam, None);
         assert_eq!(r.accepted, 2);
         assert_eq!(r.rejected, 0);
         assert_eq!(r.highwater, Some(NOW));
@@ -829,7 +892,7 @@ mod tests {
                 {"t": NOW - 180, "vmc": 7}
             ]
         }));
-        let r = render_batch(&b, "pt2", NOW, None);
+        let r = render_batch(&b, "pt2", NOW, chrono_tz::Europe::Amsterdam, None);
         assert_eq!(r.accepted, 4);
         assert_eq!(r.rejected, 1);
         let lines: Vec<&str> = r.body.lines().collect();
@@ -865,7 +928,7 @@ mod tests {
                 {"t": NOW - 120, "vmc": 5}
             ]
         }));
-        let r = render_batch(&b, "pt2", NOW, None);
+        let r = render_batch(&b, "pt2", NOW, chrono_tz::Europe::Amsterdam, None);
         assert_eq!(r.accepted, 1);
         assert_eq!(r.rejected, 3);
         assert_eq!(r.highwater, Some(NOW - 120));
@@ -883,7 +946,7 @@ mod tests {
                 {"type": "run", "start": NOW, "end": NOW}
             ]
         }));
-        let r = render_batch(&b, "pt2", NOW, None);
+        let r = render_batch(&b, "pt2", NOW, chrono_tz::Europe::Amsterdam, None);
         assert_eq!(r.accepted, 0);
         assert_eq!(r.highwater, None);
         let day = NOW - NOW.rem_euclid(86_400);
@@ -964,7 +1027,7 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
                 []
             ]
         }));
-        let r = render_batch(&b, "pt2", NOW, None);
+        let r = render_batch(&b, "pt2", NOW, chrono_tz::Europe::Amsterdam, None);
         assert_eq!((r.accepted, r.rejected, r.highwater), (0, 0, None));
         let lines: Vec<&str> = r.body.lines().collect();
         assert_eq!(
@@ -975,6 +1038,20 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
                 format!("pebble_hrv,device=pt2 samples=0i,pairs=0i {}", NOW - 1200),
             ]
         );
+    }
+
+    #[test]
+    fn daily_points_carry_the_local_date() {
+        let tz = chrono_tz::Europe::Amsterdam;
+        // 2025-01-15 and 2025-07-15, local midnight: 23:00Z and 22:00Z the day before
+        assert_eq!(day_stamp(1_736_895_600, tz), Some(1_736_899_200));
+        assert_eq!(day_stamp(1_752_530_400, tz), Some(1_752_537_600));
+        // any time of the day gives the same point; so does midnight UTC
+        assert_eq!(day_stamp(1_736_981_999, tz), Some(1_736_899_200));
+        assert_eq!(day_stamp(1_736_899_200, tz), Some(1_736_899_200));
+        // west of Greenwich too
+        let ny = chrono_tz::America::New_York;
+        assert_eq!(day_stamp(1_736_917_200, ny), Some(1_736_899_200));
     }
 
     #[test]
@@ -1004,8 +1081,8 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
     #[test]
     fn replaying_a_batch_renders_identically() {
         let b = batch(json!({"device": "pt2", "minutes": [{"t": NOW + 5, "vmc": 1}]}));
-        let a = render_batch(&b, "pt2", NOW, None).body;
-        let c = render_batch(&b, "pt2", NOW + 30, None).body;
+        let a = render_batch(&b, "pt2", NOW, chrono_tz::Europe::Amsterdam, None).body;
+        let c = render_batch(&b, "pt2", NOW + 30, chrono_tz::Europe::Amsterdam, None).body;
         assert_eq!(a, c);
     }
 
@@ -1056,8 +1133,13 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
                 resting_hr_vmc_max: 40,
                 resting_hr_min_samples: 20,
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
+                endurain: None,
             },
-            http: reqwest::Client::new(),
+            http: {
+                install_tls_provider();
+                reqwest::Client::new()
+            },
+            endurain_wake: Default::default(),
         }))
     }
 
@@ -1173,8 +1255,13 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
                 resting_hr_vmc_max: 40,
                 resting_hr_min_samples: 20,
                 listen_addr: "127.0.0.1:0".parse().unwrap(),
+                endurain: None,
             },
-            http: reqwest::Client::new(),
+            http: {
+                install_tls_provider();
+                reqwest::Client::new()
+            },
+            endurain_wake: Default::default(),
         }))
     }
 

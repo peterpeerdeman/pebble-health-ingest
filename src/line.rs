@@ -62,6 +62,16 @@ impl Point {
         self
     }
 
+    /// String field, quoted and escaped.
+    pub fn sfield(&mut self, k: &str, v: &str) -> &mut Self {
+        if !self.fields.is_empty() {
+            self.fields.push(',');
+        }
+        let v = v.replace('\\', "\\\\").replace('"', "\\\"");
+        self.fields.push_str(&format!("{k}=\"{v}\""));
+        self
+    }
+
     /// `None` when the point has no fields.
     pub fn finish(&self) -> Option<String> {
         if self.fields.is_empty() {
@@ -96,6 +106,13 @@ mod tests {
             p.finish().unwrap(),
             "pebble_minute,device=pt2-peter,source=alloy steps=12i,vmc=340i 1757846400"
         );
+    }
+
+    #[test]
+    fn string_fields_are_quoted_and_escaped() {
+        let mut p = Point::new("m", 1);
+        p.sfield("a", r#"{"x":"\\"}"#).ifield("n", Some(2));
+        assert_eq!(p.finish().unwrap(), r#"m a="{\"x\":\"\\\\\"}",n=2i 1"#);
     }
 
     #[test]

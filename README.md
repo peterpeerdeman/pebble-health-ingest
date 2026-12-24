@@ -48,7 +48,7 @@ Reply: `{"accepted": 2, "rejected": 0, "highwater": 1757846460}`.
 
 Rules applied on the way in:
 
-- timestamps are snapped to the minute (daily: to the day), so replays overwrite
+- timestamps are snapped to the minute (daily: to midnight UTC of the local date, see `HEALTH_TZ`), so replays overwrite
   instead of duplicating: **idempotent**, the property the whole design rests on;
 - minutes older than 8 days or more than 2 minutes in the future are rejected (counted, not fatal);
 - device and activity type are tag values, restricted to `[A-Za-z0-9_-]`;
@@ -59,9 +59,10 @@ Rules applied on the way in:
 | Measurement | Tags | Fields | Timestamp |
 |---|---|---|---|
 | `pebble_minute` | `device`, `source=alloy` | `steps`, `hr`, `vmc`, `orientation`, `light` (all int, sparse) | minute |
-| `pebble_daily` | `device` | `steps`, `sleep_s`, `sleep_restful_s`, `active_s`, `distance_m`, `active_kcal`, `resting_kcal`, `hr_resting`¹ | start of day |
+| `pebble_daily` | `device` | `steps`, `sleep_s`, `sleep_restful_s`, `active_s`, `distance_m`, `active_kcal`, `resting_kcal`, `hr_resting`¹ | midnight UTC of the local date |
 | `pebble_hrv` | `device` | `ppi_ms`, `samples`, `pairs` (int), `rmssd_ms`, `sd_ms` (float); `samples=0` means the worker ran but the sensor had no reading | minute |
 | `pebble_activity` | `device`, `type` | `duration_s` | session start |
+| `endurain_sync` | `kind` | `id`, `version`, `sent`: the Endurain records this service created | midnight UTC of the date |
 
 ¹ server-computed from `pebble_minute` history when possible; see below.
 
@@ -104,6 +105,32 @@ Rationale and the full crosswalk are in
 [docs/consolidation-plan.md](docs/consolidation-plan.md). Both are
 idempotent and failures are logged, not fatal.
 
+### Endurain
+
+With `ENDURAIN_URL` and `ENDURAIN_API_KEY` set, steps and sleep also go to a
+self-hosted [Endurain](https://github.com/endurain-project/endurain) (tested with
+v0.22.4). About a minute after each watch sync, and at startup, the last
+`ENDURAIN_DAYS` days are read back from InfluxDB and whatever changed is sent. A
+failure is logged and caught up after the next sync; it never affects an ingest.
+
+- **Steps**: the day's total.
+- **Sleep**: total, restful sleep as deep (an approximation), resting heart rate.
+  When the stored sessions account for the night, also bedtime, wake time, time
+  awake, naps and the heart rate range.
+- The watch does not measure REM or light sleep, so Endurain's sleep score comes out too low.
+- HRV is not sent: Endurain only has a label for it.
+- Days that already have a record from you or Garmin are left alone, and so are
+  our own records once you edit or delete them.
+
+Set `ENDURAIN_DAYS` higher for one start to send older days (30 writes a minute).
+API keys expire, after 365 days by default; the log then says `401`.
+
+### Upgrading to 1.4.0
+
+Before 1.4.0 `pebble_daily` rows were filed a day early. With pebble-ingest
+stopped, `scripts/repair-daily-dates.py http://influxdb:8086` shows what it would
+move, and `--apply` backs the rows up and moves them.
+
 ## Configuration
 
 | Variable | Default | |
@@ -114,10 +141,13 @@ idempotent and failures are logged, not fatal.
 | `INFLUX_USER` / `INFLUX_PASSWORD` | unset | Influx basic auth |
 | `INFLUX_RETENTION` | `104w` | default retention policy on `pebble`; `none` to skip |
 | `HEALTH_DB` | `health` | unified Fitbit-schema database to mirror into; `none` to disable |
-| `HEALTH_TZ` | `Europe/Amsterdam` | timezone for daily local-midnight timestamps in `health` |
+| `HEALTH_TZ` | `Europe/Amsterdam` | your timezone: which day a daily rollup or a night belongs to |
 | `RESTING_HR_LOOKBACK_HOURS` | `20` | how far back to query `pebble_minute` history for the resting HR estimate |
 | `RESTING_HR_VMC_MAX` | `40` | `vmc` at or below this counts as "still"; not yet calibrated against real device data |
 | `RESTING_HR_MIN_SAMPLES` | `20` | minimum still, HR-bearing minutes required before publishing an estimate |
+| `ENDURAIN_URL` | unset | base URL of an Endurain instance to push steps and sleep to; unset disables it |
+| `ENDURAIN_API_KEY` | unset | Endurain API key with the `health:read` and `health:write` scopes |
+| `ENDURAIN_DAYS` | `3` | days brought up to date after each watch sync, today included |
 | `LISTEN_ADDR` | `0.0.0.0:8088` | |
 | `RUST_LOG` | `info` | |
 

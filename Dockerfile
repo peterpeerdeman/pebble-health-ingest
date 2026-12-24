@@ -27,6 +27,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 
 FROM debian:bookworm-slim
 COPY --from=build /pebble-ingest /usr/local/bin/pebble-ingest
+# The slim image has no CA certificates; HTTPS to Endurain needs them.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 ENV INFLUX_URL=http://influxdb:8086 \
     INFLUX_DB=pebble \
     LISTEN_ADDR=0.0.0.0:8088 \

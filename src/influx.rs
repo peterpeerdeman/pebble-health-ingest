@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use crate::endurain::Session;
 use crate::resting_hr::MinuteSample;
 use crate::AppState;
 
@@ -82,6 +83,73 @@ pub async fn minutes_between(
         .collect())
 }
 
+/// One `pebble_daily` point; `t` is the date's midnight in UTC.
+pub struct DailyRow {
+    pub t: i64,
+    pub steps: Option<i64>,
+    pub sleep_s: Option<i64>,
+    pub sleep_restful_s: Option<i64>,
+    pub hr_resting: Option<i64>,
+}
+
+fn rows(v: &serde_json::Value) -> impl Iterator<Item = &serde_json::Value> {
+    v["results"][0]["series"][0]["values"]
+        .as_array()
+        .into_iter()
+        .flatten()
+}
+
+/// The device the newest daily rollup came from.
+pub async fn latest_daily_device(st: &Arc<AppState>) -> anyhow::Result<Option<String>> {
+    let q = "SELECT \"steps\", \"device\" FROM \"pebble_daily\" ORDER BY time DESC LIMIT 1";
+    let v = query(st, &st.cfg.influx_db, q).await?;
+    let device = rows(&v).next().and_then(|r| r[2].as_str());
+    Ok(device.and_then(crate::sanitize_device))
+}
+
+pub async fn daily_since(
+    st: &Arc<AppState>,
+    device: &str,
+    since: i64,
+) -> anyhow::Result<Vec<DailyRow>> {
+    let q = format!(
+        "SELECT \"steps\", \"sleep_s\", \"sleep_restful_s\", \"hr_resting\" FROM \"pebble_daily\" WHERE \"device\" = '{device}' AND time >= {since}s"
+    );
+    let v = query(st, &st.cfg.influx_db, &q).await?;
+    Ok(rows(&v)
+        .filter_map(|r| {
+            Some(DailyRow {
+                t: r[0].as_i64()?,
+                steps: r[1].as_i64(),
+                sleep_s: r[2].as_i64(),
+                sleep_restful_s: r[3].as_i64(),
+                hr_resting: r[4].as_i64(),
+            })
+        })
+        .collect())
+}
+
+/// Sleep sessions that started at or after `since`, naps included.
+pub async fn sleep_since(
+    st: &Arc<AppState>,
+    device: &str,
+    since: i64,
+) -> anyhow::Result<Vec<Session>> {
+    let q = format!(
+        "SELECT \"duration_s\" FROM \"pebble_activity\" WHERE \"device\" = '{device}' AND \"type\" = 'sleep' AND time >= {since}s"
+    );
+    let v = query(st, &st.cfg.influx_db, &q).await?;
+    Ok(rows(&v)
+        .filter_map(|r| {
+            let start = r[0].as_i64()?;
+            Some(Session {
+                start,
+                end: start + r[1].as_i64()?,
+            })
+        })
+        .collect())
+}
+
 /// Best-effort, idempotent schema setup at startup. Never fatal: the service
 /// still starts if Influx is down, and the first write will surface the error.
 ///
@@ -146,7 +214,7 @@ async fn exec(st: &Arc<AppState>, stmt: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn query(st: &Arc<AppState>, db: &str, q: &str) -> anyhow::Result<serde_json::Value> {
+pub async fn query(st: &Arc<AppState>, db: &str, q: &str) -> anyhow::Result<serde_json::Value> {
     let url = format!("{}/query", st.cfg.influx_url);
     let mut params = base_params(st, db);
     params.push(("q", q.to_string()));
