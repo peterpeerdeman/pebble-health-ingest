@@ -19,7 +19,7 @@ All except `/healthz` require `Authorization: Bearer $INGEST_TOKEN`.
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/healthz` | liveness (`ok`) |
-| `POST` | `/v1/pebble/minutes` | ingest a batch: minutes, optional daily rollup, optional activities |
+| `POST` | `/v1/pebble/minutes` | ingest a batch: minutes, optional daily rollup, activities and HRV bursts |
 | `GET` | `/v1/pebble/state?device=NAME` | newest minute stored for that device (unix seconds) |
 | `POST` | `/v1/pebble/state` `{"device":"NAME"}` | same, for the watch (its runtime can only POST reliably) |
 
@@ -40,6 +40,10 @@ is a few KB). `hr` of 0 means no sample and is omitted.
 }
 ```
 
+Night-time heart rate variability arrives as `"hrv": [[t, ppi_ms, rmssd_x10, sd_x10, samples, pairs]]`,
+one row per measurement burst (RMSSD and SD in tenths of a millisecond). The reply
+then also has `"hrv": <rows>`; the watch keeps its rows until it sees that.
+
 Reply: `{"accepted": 2, "rejected": 0, "highwater": 1757846460}`.
 
 Rules applied on the way in:
@@ -56,6 +60,7 @@ Rules applied on the way in:
 |---|---|---|---|
 | `pebble_minute` | `device`, `source=alloy` | `steps`, `hr`, `vmc`, `orientation`, `light` (all int, sparse) | minute |
 | `pebble_daily` | `device` | `steps`, `sleep_s`, `sleep_restful_s`, `active_s`, `distance_m`, `active_kcal`, `resting_kcal`, `hr_resting`¹ | start of day |
+| `pebble_hrv` | `device` | `ppi_ms`, `samples`, `pairs` (int), `rmssd_ms`, `sd_ms` (float); `samples=0` means the worker ran but the sensor had no reading | minute |
 | `pebble_activity` | `device`, `type` | `duration_s` | session start |
 
 ¹ server-computed from `pebble_minute` history when possible; see below.
@@ -71,7 +76,8 @@ instead queries its own `pebble_minute` history (`RESTING_HR_LOOKBACK_HOURS`,
 default 20h) and estimates resting HR as the **median** heart rate among
 minutes that were still (`vmc <= RESTING_HR_VMC_MAX`, default 40, and
 `steps=0`), publishing it only once at least `RESTING_HR_MIN_SAMPLES` (default
-20) such minutes exist. See the doc comment in `src/resting_hr.rs` for why
+20) such minutes exist. For a day that has already ended, only that day's own
+minutes are used. See the doc comment in `src/resting_hr.rs` for why
 median rather than a low percentile or the daily minimum: those were tested
 against ~20 days of paired Fitbit data and consistently undershot Fitbit's own
 reported value by 7-9 bpm, most likely PPG sensor noise pulling the low end

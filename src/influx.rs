@@ -48,17 +48,18 @@ pub async fn last_minute(st: &Arc<AppState>, device: &str) -> anyhow::Result<Opt
     Ok(v["results"][0]["series"][0]["values"][0][0].as_i64())
 }
 
-/// `hr`, `vmc` and `steps` for every `pebble_minute` point at or after
-/// `since` (unix seconds), for the resting heart rate estimate in
+/// `hr`, `vmc` and `steps` for every `pebble_minute` point in
+/// `[since, until)` (unix seconds), for the resting heart rate estimate in
 /// `resting_hr::compute`. Missing fields on a given minute come back as
 /// `None` from Influx and are kept as such, not coerced to zero.
-pub async fn recent_minutes(
+pub async fn minutes_between(
     st: &Arc<AppState>,
     device: &str,
     since: i64,
+    until: i64,
 ) -> anyhow::Result<Vec<MinuteSample>> {
     let q = format!(
-        "SELECT hr, vmc, steps FROM \"pebble_minute\" WHERE \"device\" = '{device}' AND time >= {since}s"
+        "SELECT hr, vmc, steps FROM \"pebble_minute\" WHERE \"device\" = '{device}' AND time >= {since}s AND time < {until}s"
     );
     let v = query(st, &st.cfg.influx_db, &q).await?;
 

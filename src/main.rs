@@ -240,7 +240,15 @@ pub struct Batch {
     daily: Option<Daily>,
     #[serde(default)]
     activities: Vec<Activity>,
+    #[serde(default)]
+    hrv: Vec<HrvRow>,
 }
+
+/// One HRV measurement burst from the watch's background worker, as a compact
+/// row `[t, ppi_ms, rmssd_x10, sd_x10, samples, pairs]`:
+/// mean beat interval, RMSSD and standard deviation (tenths of a millisecond),
+/// intervals received, and successive interval pairs RMSSD was computed from.
+type HrvRow = Vec<i64>;
 
 /// A minute either as an object (`{"t":..,"steps":..}`, the documented form)
 /// or as a compact row `[t, steps, vmc, orientation, light, hr]` (what the
@@ -324,6 +332,11 @@ pub struct IngestReply {
     rejected: usize,
     /// Newest minute timestamp (unix seconds) now stored for this device.
     highwater: Option<i64>,
+    /// HRV rows processed, present only when the batch had any. The watch keeps
+    /// its rows until it sees this, so a server without HRV support (which
+    /// ignores the unknown field) cannot make it discard them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hrv: Option<usize>,
 }
 
 // ---------- rendering ----------
@@ -417,12 +430,42 @@ fn render_batch(batch: &Batch, device: &str, now: i64, resting_hr: Option<i64>) 
         }
     }
 
+    for row in &batch.hrv {
+        if let Some(l) = render_hrv(row, device, &in_range) {
+            body.push_str(&l);
+            body.push('\n');
+        }
+    }
+
     Rendered {
         body,
         accepted,
         rejected,
         highwater,
     }
+}
+
+/// Bursts without a plausible beat interval still record `samples`: a zero says
+/// "the worker ran but the sensor had nothing", which a missing point can't.
+fn render_hrv(row: &[i64], device: &str, in_range: &impl Fn(i64) -> bool) -> Option<String> {
+    let at = |i: usize| row.get(i).copied();
+    let t = at(0).filter(|&t| in_range(t))?;
+    let samples = at(4).filter(|&n| n >= 0)?;
+    let ppi = at(1).filter(|v| samples > 0 && (300..=2000).contains(v));
+    let pairs = at(5).filter(|&n| n >= 0);
+    let tenths = |v: Option<i64>| v.map(|x| x as f64 / 10.0);
+
+    let mut p = line::Point::new("pebble_hrv", t - t.rem_euclid(60));
+    p.tag("device", device);
+    p.ifield("ppi_ms", ppi)
+        .ffield(
+            "rmssd_ms",
+            tenths(at(2).filter(|_| ppi.is_some() && pairs.is_some_and(|n| n > 0))),
+        )
+        .ffield("sd_ms", tenths(at(3).filter(|_| ppi.is_some())))
+        .ifield("samples", Some(samples))
+        .ifield("pairs", pairs);
+    p.finish()
 }
 
 // ---------- health mirror (Option A) ----------
@@ -537,10 +580,13 @@ async fn ingest(
     // Only worth the extra query on the page that actually carries a daily
     // rollup (once per sync, per the watchapp's `extras` pattern) - every
     // other page is just minute history with nothing to attach it to.
-    let resting_hr = if batch.daily.is_some() {
-        estimate_resting_hr(&st, &device, now).await
-    } else {
-        None
+    let resting_hr = match &batch.daily {
+        Some(d) => {
+            let (since, until) =
+                resting_hr_window(d.t, now, st.cfg.health_tz, st.cfg.resting_hr_lookback_hours);
+            estimate_resting_hr(&st, &device, since, until).await
+        }
+        None => None,
     };
 
     let r = render_batch(&batch, &device, now, resting_hr);
@@ -572,6 +618,7 @@ async fn ingest(
         rejected = r.rejected,
         daily = batch.daily.is_some(),
         activities = batch.activities.len(),
+        hrv = batch.hrv.len(),
         highwater = ?r.highwater,
         resting_hr = ?resting_hr,
         "batch written"
@@ -580,17 +627,37 @@ async fn ingest(
         accepted: r.accepted,
         rejected: r.rejected,
         highwater: r.highwater,
+        hrv: (!batch.hrv.is_empty()).then_some(batch.hrv.len()),
     }))
 }
 
-/// Queries recent `pebble_minute` history and estimates resting heart rate
+/// Which `pebble_minute` history a daily rollup's resting HR comes from. The
+/// current day looks back from now, so last night's sleep is included. A
+/// finished day (the watch re-sends yesterday's final totals) uses that day
+/// only; looking back from now would file today's estimate under yesterday.
+fn resting_hr_window(day_t: i64, now: i64, tz: chrono_tz::Tz, lookback_hours: i64) -> (i64, i64) {
+    // 36 h past a local midnight is always inside the next local day,
+    // including on 23- and 25-hour days.
+    let day = local_midnight(day_t, tz)
+        .and_then(|start| Some((start, local_midnight(start + 36 * 3600, tz)?)));
+    match day {
+        Some((start, end)) if end <= now => (start, end),
+        _ => (now - lookback_hours * 3600, now + MAX_FUTURE_SECS),
+    }
+}
+
+/// Queries `pebble_minute` history in `[since, until)` and estimates resting heart rate
 /// from it (see resting_hr.rs). `None` on a query failure or when there
 /// simply isn't a confident estimate yet - both cases fall back to the
 /// watch's own value in render_batch/render_health, so this is never fatal
 /// to the ingest.
-async fn estimate_resting_hr(st: &Arc<AppState>, device: &str, now: i64) -> Option<i64> {
-    let since = now - st.cfg.resting_hr_lookback_hours * 3600;
-    let minutes = match influx::recent_minutes(st, device, since).await {
+async fn estimate_resting_hr(
+    st: &Arc<AppState>,
+    device: &str,
+    since: i64,
+    until: i64,
+) -> Option<i64> {
+    let minutes = match influx::minutes_between(st, device, since, until).await {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(device = %device, error = %e, "resting hr history query failed");
@@ -644,6 +711,7 @@ async fn state_for(
         accepted: 0,
         rejected: 0,
         highwater: hw,
+        hrv: None,
     }))
 }
 
@@ -884,6 +952,56 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
     }
 
     #[test]
+    fn renders_hrv_bursts() {
+        let b = batch(json!({
+            "device": "pt2",
+            "hrv": [
+                [NOW + 5, 1012, 423, 518, 160, 150],
+                [NOW - 600, 990, 0, 105, 4, 0],      // no successive pairs: no RMSSD
+                [NOW - 1200, 0, 0, 0, 0, 0],         // worker ran, sensor had nothing
+                [NOW - 9 * 86_400, 1000, 1, 1, 1, 1], // too old
+                [NOW, 1000],                          // truncated row
+                []
+            ]
+        }));
+        let r = render_batch(&b, "pt2", NOW, None);
+        assert_eq!((r.accepted, r.rejected, r.highwater), (0, 0, None));
+        let lines: Vec<&str> = r.body.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                format!("pebble_hrv,device=pt2 ppi_ms=1012i,rmssd_ms=42.3,sd_ms=51.8,samples=160i,pairs=150i {NOW}"),
+                format!("pebble_hrv,device=pt2 ppi_ms=990i,sd_ms=10.5,samples=4i,pairs=0i {}", NOW - 600),
+                format!("pebble_hrv,device=pt2 samples=0i,pairs=0i {}", NOW - 1200),
+            ]
+        );
+    }
+
+    #[test]
+    fn resting_hr_window_keeps_finished_days_to_themselves() {
+        let tz = chrono_tz::Europe::Amsterdam;
+        // 2025-01-15 and -16, local midnight (CET)
+        let (day, next) = (1_736_895_600, 1_736_982_000);
+        let now = next + 10 * 3600;
+        assert_eq!(resting_hr_window(day, now, tz, 20), (day, next));
+        assert_eq!(
+            resting_hr_window(next, now, tz, 20),
+            (now - 20 * 3600, now + MAX_FUTURE_SECS)
+        );
+        // 2025-03-30 has 23 hours, 2025-10-26 has 25
+        let spring = 1_743_289_200;
+        let autumn = 1_761_429_600;
+        assert_eq!(
+            resting_hr_window(spring, spring + 3 * 86_400, tz, 20),
+            (spring, spring + 23 * 3600)
+        );
+        assert_eq!(
+            resting_hr_window(autumn, autumn + 3 * 86_400, tz, 20),
+            (autumn, autumn + 25 * 3600)
+        );
+    }
+
+    #[test]
     fn replaying_a_batch_renders_identically() {
         let b = batch(json!({"device": "pt2", "minutes": [{"t": NOW + 5, "vmc": 1}]}));
         let a = render_batch(&b, "pt2", NOW, None).body;
@@ -989,7 +1107,8 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
             IngestReply {
                 accepted: 1,
                 rejected: 0,
-                highwater: Some(expected_t)
+                highwater: Some(expected_t),
+                hrv: None
             }
         );
         let w = writes.lock().unwrap();
@@ -997,7 +1116,7 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
         assert!(w[0].starts_with("pebble_minute,device=pt2,source=alloy steps=12i,hr=68i"));
     }
 
-    /// Like `mock_influx`, but `/query` answers a `recent_minutes`-shaped
+    /// Like `mock_influx`, but `/query` answers a `minutes_between`-shaped
     /// query (`SELECT hr, vmc, steps FROM pebble_minute ...`) with 25 still,
     /// low-HR rows (hr 44-46, vmc=5, steps=0) - enough to clear
     /// `resting_hr_min_samples` and produce a confident estimate distinct
@@ -1091,6 +1210,27 @@ caloriesBMR=1680.0,activityCalories=940.0,activeMinutes=55.0,restingHeartRate=52
             health.contains("restingHeartRate=45.0"),
             "expected restingHeartRate=45.0, got: {health}"
         );
+    }
+
+    #[tokio::test]
+    async fn hrv_only_batch_is_written_and_acknowledged() {
+        let (url, writes) = mock_influx().await;
+        let payload = json!({
+            "device": "pt2",
+            "hrv": [[unix_now() - 600, 1012, 423, 518, 160, 150]]
+        });
+        let req = Request::post("/v1/pebble/minutes")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer dev-token")
+            .body(Body::from(payload.to_string()))
+            .unwrap();
+        let resp = app(&url).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let reply: IngestReply = body_json(resp).await;
+        assert_eq!(reply.hrv, Some(1));
+        let w = writes.lock().unwrap();
+        assert_eq!(w.len(), 1);
+        assert!(w[0].starts_with("pebble_hrv,device=pt2 ppi_ms=1012i,rmssd_ms=42.3"));
     }
 
     #[tokio::test]
