@@ -189,8 +189,9 @@ to that compose file; it reaches Influx by container name on the same network:
     depends_on: [influxdb]
 ```
 
-Then provision `grafana/provisioning/` (datasource + dashboard) or import
-`grafana/provisioning/dashboards/pebble-health.json` by hand.
+Then import `grafana/health-dashboard.json` (the "Health" dashboard) by hand. Its
+panels point at the author's `pebble` and `health` InfluxDB datasources by uid, so
+replace those two uids with your own, and set the Endurain link at the top.
 
 ### Reachability
 
